@@ -1,5 +1,4 @@
 import html
-import io
 import os
 import re
 from typing import Annotated
@@ -18,224 +17,143 @@ from langgraph.graph.message import add_messages
 from pypdf import PdfReader
 from typing_extensions import TypedDict
 
-# ==========================================
-# STEP 1: Load API Key from .env
-# ==========================================
+# 1. Load Gemini API key from .env
 load_dotenv()
 API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
 
-CHAT_MODEL = "gemini-3.5-flash-lite"
-EMBEDDING_MODEL = "gemini-embedding-001"
 
-
-# ==========================================
-# STEP 2: Read text from PDF or Website
-# ==========================================
-def read_pdf(pdf_file) -> list[Document]:
-    """Read every page of an uploaded PDF and return LangChain Documents."""
-    reader = PdfReader(io.BytesIO(pdf_file.getvalue()))
+# 2. Extract text from a PDF or Website (returns LangChain Documents)
+def read_pdf(pdf_file):
+    pdf_file.seek(0)
     docs = []
-    for page_num, page in enumerate(reader.pages, start=1):
+    for i, page in enumerate(PdfReader(pdf_file).pages, start=1):
         text = (page.extract_text() or "").strip()
         if text:
-            docs.append(
-                Document(
-                    page_content=text,
-                    metadata={"source": f"{pdf_file.name} (page {page_num})"},
-                )
-            )
-    if not docs:
-        raise ValueError("No readable text found in this PDF.")
+            docs.append(Document(page_content=text, metadata={"source": f"{pdf_file.name} (page {i})"}))
     return docs
 
 
-def read_website(url: str) -> list[Document]:
-    """Download a webpage and strip HTML tags to get clean text."""
-    url = url.strip()
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
-
-    response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-    response.raise_for_status()
-
-    # Remove <script> and <style> blocks, then remove remaining HTML tags
-    page_html = re.sub(r"<(script|style).*?>.*?</\1>", " ", response.text, flags=re.S | re.I)
-    text = re.sub(r"<[^>]+>", " ", page_html)
-    text = re.sub(r"\s+", " ", html.unescape(text)).strip()
-
-    if not text:
-        raise ValueError("Could not extract text from this website.")
-    return [Document(page_content=text, metadata={"source": url})]
+def read_website(url):
+    url = url.strip() if url.strip().startswith(("http://", "https://")) else "https://" + url.strip()
+    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+    resp.raise_for_status()
+    raw = re.sub(r"<(script|style).*?>.*?</\1>", " ", resp.text, flags=re.S | re.I)
+    text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw))).strip()
+    return [Document(page_content=text, metadata={"source": url})] if text else []
 
 
-# ==========================================
-# STEP 3: Split text & save to Vector Store
-# ==========================================
-def add_to_vector_store(docs: list[Document], vector_store=None) -> InMemoryVectorStore:
-    """Split documents into small chunks, embed them, and store them in memory."""
-    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-    chunks = splitter.split_documents(docs)
-
-    if vector_store is None:
-        embeddings = GoogleGenerativeAIEmbeddings(
-            model=EMBEDDING_MODEL, google_api_key=API_KEY
-        )
-        vector_store = InMemoryVectorStore(embedding=embeddings)
-
-    vector_store.add_documents(chunks)
-    return vector_store
+# 3. LangChain: Split text into chunks & store embeddings in memory
+def save_docs(docs, store):
+    if not docs:
+        raise ValueError("No readable text found.")
+    chunks = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200).split_documents(docs)
+    if store is None:
+        embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001", google_api_key=API_KEY)
+        store = InMemoryVectorStore(embedding=embeddings)
+    store.add_documents(chunks)
+    return store
 
 
-# ==========================================
-# STEP 4: Build LangGraph (Retrieve -> Answer)
-# ==========================================
+# 4. LangGraph: 2-step workflow (retrieve -> generate) with memory
 class ChatState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]  # Full chat history
-    context: str                                          # Matching text chunks
+    messages: Annotated[list[BaseMessage], add_messages]
+    context: str
 
 
-def get_reply_text(content) -> str:
-    """Convert Gemini response content into a plain string."""
-    if isinstance(content, str):
-        return content
-    return "\n".join(item.get("text", "") for item in content if isinstance(item, dict))
+def build_graph(store, memory):
+    llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", google_api_key=API_KEY, temperature=0.2)
 
-
-def build_graph(vector_store, memory):
-    """Create a 2-step LangGraph workflow: retrieve -> generate."""
-    llm = ChatGoogleGenerativeAI(
-        model=CHAT_MODEL, google_api_key=API_KEY, temperature=0.2
-    )
-
-    # Node 1: Search the PDF/website for chunks relevant to the user's question
     def retrieve(state: ChatState):
-        if vector_store is None:
+        if store is None:
             return {"context": ""}
-        question = state["messages"][-1].content
-        found_docs = vector_store.similarity_search(question, k=4)
-        context = "\n\n".join(
-            f"[{doc.metadata.get('source', 'source')}]\n{doc.page_content}"
-            for doc in found_docs
-        )
+        docs = store.similarity_search(state["messages"][-1].content, k=4)
+        context = "\n\n".join(f"[{d.metadata['source']}]\n{d.page_content}" for d in docs)
         return {"context": context}
 
-    # Node 2: Ask Gemini to answer using that context + chat history
     def generate(state: ChatState):
-        if state["context"]:
-            prompt = (
-                "Answer the question using only the context below. "
-                "If the answer is not in the context, say you couldn't find it.\n\n"
-                f"Context:\n{state['context']}"
-            )
-        else:
-            prompt = "Tell the user to upload a PDF or add a website URL in the sidebar first."
+        system = (
+            f"Answer using only this context. If not found, say so.\n\n{state['context']}"
+            if state["context"]
+            else "Ask the user to upload a PDF or load a website URL first."
+        )
+        reply = llm.invoke([SystemMessage(content=system), *state["messages"]])
+        return {"messages": [reply]}
 
-        response = llm.invoke([SystemMessage(content=prompt), *state["messages"]])
-        return {"messages": [response]}
-
-    # Connect the graph: START -> retrieve -> generate -> END
     graph = StateGraph(ChatState)
     graph.add_node("retrieve", retrieve)
     graph.add_node("generate", generate)
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "generate")
     graph.add_edge("generate", END)
-
     return graph.compile(checkpointer=memory)
 
 
-# ==========================================
-# STEP 5: Streamlit UI - Setup & Sidebar
-# ==========================================
-st.set_page_config(page_title="Simple PDF & Web Chatbot", page_icon="💬")
+# 5. Streamlit UI
+st.set_page_config(page_title="PDF & Web Chatbot", page_icon="💬")
 st.title("💬 PDF & Website Chatbot")
 
 if not API_KEY:
-    st.error("API key not found. Add GOOGLE_API_KEY (or GEMINI_API_KEY) to your .env file.")
+    st.error("Add GOOGLE_API_KEY (or GEMINI_API_KEY) to your .env file.")
     st.stop()
 
-# Keep data across Streamlit reruns
-if "vector_store" not in st.session_state:
-    st.session_state.vector_store = None
-if "memory" not in st.session_state:
-    st.session_state.memory = MemorySaver()
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "sources" not in st.session_state:
-    st.session_state.sources = []
+st.session_state.setdefault("store", None)
+st.session_state.setdefault("memory", MemorySaver())
+st.session_state.setdefault("messages", [])
+st.session_state.setdefault("sources", [])
 
 with st.sidebar:
-    st.header("Add Knowledge")
+    st.header("Add Source")
 
-    # Upload PDF
-    pdf_file = st.file_uploader("Upload a PDF", type=["pdf"])
-    if st.button("Load PDF") and pdf_file:
-        with st.spinner("Reading PDF..."):
-            try:
-                docs = read_pdf(pdf_file)
-                st.session_state.vector_store = add_to_vector_store(
-                    docs, st.session_state.vector_store
-                )
-                st.session_state.sources.append(pdf_file.name)
-                st.success(f"Loaded {pdf_file.name}")
-            except Exception as e:
-                st.error(f"Error: {e}")
+    pdf = st.file_uploader("Upload a PDF", type=["pdf"])
+    if st.button("Load PDF") and pdf:
+        try:
+            st.session_state.store = save_docs(read_pdf(pdf), st.session_state.store)
+            st.session_state.sources.append(pdf.name)
+            st.success(f"Loaded {pdf.name}")
+        except Exception as e:
+            st.error(f"Error: {e}")
 
-    # Enter Website URL
     url = st.text_input("Website URL", placeholder="https://example.com")
     if st.button("Load Website") and url:
-        with st.spinner("Reading website..."):
-            try:
-                docs = read_website(url)
-                st.session_state.vector_store = add_to_vector_store(
-                    docs, st.session_state.vector_store
-                )
-                st.session_state.sources.append(url)
-                st.success("Website loaded!")
-            except Exception as e:
-                st.error(f"Error: {e}")
+        try:
+            st.session_state.store = save_docs(read_website(url), st.session_state.store)
+            st.session_state.sources.append(url)
+            st.success("Website loaded!")
+        except Exception as e:
+            st.error(f"Error: {e}")
 
-    # Show loaded files/URLs
     if st.session_state.sources:
         st.divider()
-        st.write("**Loaded:**")
-        for s in st.session_state.sources:
-            st.write(f"- {s}")
+        st.write("**Loaded:**\n" + "\n".join(f"- {s}" for s in st.session_state.sources))
 
     st.divider()
     if st.button("Clear All"):
-        st.session_state.vector_store = None
-        st.session_state.memory = MemorySaver()
-        st.session_state.messages = []
-        st.session_state.sources = []
+        st.session_state.update(store=None, memory=MemorySaver(), messages=[], sources=[])
         st.rerun()
 
-
-# ==========================================
-# STEP 6: Streamlit UI - Chat Box
-# ==========================================
-# Show previous messages
+# 6. Chat loop
 for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.write(msg["content"])
+    st.chat_message(msg["role"]).write(msg["content"])
 
-# Handle new question
-if question := st.chat_input("Ask a question about your PDF or website..."):
+if question := st.chat_input("Ask about your PDF or website..."):
     st.session_state.messages.append({"role": "user", "content": question})
-    with st.chat_message("user"):
-        st.write(question)
+    st.chat_message("user").write(question)
 
     with st.chat_message("assistant"):
         with st.spinner("Thinking..."):
             try:
-                bot = build_graph(st.session_state.vector_store, st.session_state.memory)
+                bot = build_graph(st.session_state.store, st.session_state.memory)
                 result = bot.invoke(
                     {"messages": [HumanMessage(content=question)]},
-                    config={"configurable": {"thread_id": "main-chat"}},
+                    config={"configurable": {"thread_id": "main"}},
                 )
-                answer = get_reply_text(result["messages"][-1].content)
+                content = result["messages"][-1].content
+                answer = (
+                    content
+                    if isinstance(content, str)
+                    else "\n".join(x["text"] for x in content if isinstance(x, dict) and "text" in x)
+                )
             except Exception as e:
                 answer = f"Error: {e}"
-
-            st.write(answer)
-            st.session_state.messages.append({"role": "assistant", "content": answer})
+        st.write(answer)
+        st.session_state.messages.append({"role": "assistant", "content": answer})
